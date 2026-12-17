@@ -1,0 +1,452 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tulis proyek Android
+        run: |
+          mkdir -p .
+          cat > settings.gradle.kts <<'FILE_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FlashBot"
+          include(":app")
+          FILE_EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'FILE_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2"
+              id("org.jetbrains.kotlin.android") version "1.9.24"
+          }
+
+          android {
+              namespace = "com.example.flashbot"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.flashbot"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          FILE_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'FILE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Flash Bot">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BotService"
+                      android:exported="true"
+                      android:label="Flash Bot"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          FILE_EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'FILE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="50"
+              android:packageNames="com.shopee.id" />
+          FILE_EOF
+          mkdir -p app/src/main/java/com/example/flashbot
+          cat > app/src/main/java/com/example/flashbot/Bot.kt <<'FILE_EOF'
+          package com.example.flashbot
+
+          import android.accessibilityservice.AccessibilityService
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.View
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
+          import android.widget.ScrollView
+          import android.widget.Spinner
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetAddress
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Date
+          import java.util.Locale
+          import java.util.TimeZone
+
+          // ===================== KONFIGURASI TEKS (ubah jika Shopee berubah) =====================
+          val BUY_TEXTS = listOf("Beli Sekarang", "Buy Now")
+          val SECTION_TEXTS = listOf("Metode Pembayaran")
+          val PLACE_TEXTS = listOf("Buat Pesanan", "Place Order")
+          val PAY_TEXTS = mapOf(
+              "ShopeePay" to listOf("ShopeePay"),
+              "COD" to listOf("Bayar di Tempat", "COD"),
+              "SeaBank" to listOf("SeaBank")
+          )
+          // =======================================================================================
+
+          object BotState {
+              @Volatile var armed = false
+              @Volatile var targetMs = 0L
+              @Volatile var offsetMs = 0L
+              @Volatile var method = "ShopeePay"
+              @Volatile var autoOrder = true
+              @Volatile var onLog: ((String) -> Unit)? = null
+              val buf = StringBuilder()
+
+              fun log(msg: String) {
+                  val t = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+                  val line = "[$t] $msg\n"
+                  synchronized(buf) { buf.append(line) }
+                  onLog?.invoke(line)
+              }
+          }
+
+          fun ntpOffset(): Long {
+              return try {
+                  val data = ByteArray(48)
+                  data[0] = 0x1B
+                  val addr = InetAddress.getByName("pool.ntp.org")
+                  val socket = DatagramSocket()
+                  socket.soTimeout = 3000
+                  val t0 = System.currentTimeMillis()
+                  socket.send(DatagramPacket(data, data.size, addr, 123))
+                  val resp = DatagramPacket(ByteArray(48), 48)
+                  socket.receive(resp)
+                  val t1 = System.currentTimeMillis()
+                  socket.close()
+                  val d = resp.data
+                  var secs = 0L
+                  for (i in 40..43) secs = (secs shl 8) or (d[i].toLong() and 0xFF)
+                  var frac = 0L
+                  for (i in 44..47) frac = (frac shl 8) or (d[i].toLong() and 0xFF)
+                  val server = (secs - 2208988800L) * 1000L + (frac * 1000L) / 4294967296L
+                  server - (t0 + t1) / 2
+              } catch (e: Exception) {
+                  0L
+              }
+          }
+
+          class BotService : AccessibilityService() {
+              companion object {
+                  @Volatile var instance: BotService? = null
+              }
+
+              private var worker: Thread? = null
+              private var paymentClicks = 0
+              private var lastClickAt = 0L
+
+              override fun onServiceConnected() {
+                  instance = this
+                  BotState.log("Layanan aksesibilitas aktif.")
+                  worker = Thread { loop() }.also {
+                      it.isDaemon = true
+                      it.start()
+                  }
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  instance = null
+                  worker?.interrupt()
+                  return super.onUnbind(intent)
+              }
+
+              private fun now(): Long = System.currentTimeMillis() + BotState.offsetMs
+
+              private fun loop() {
+                  try {
+                      while (!Thread.currentThread().isInterrupted) {
+                          if (!BotState.armed) {
+                              Thread.sleep(200)
+                              continue
+                          }
+                          runAttempt()
+                      }
+                  } catch (e: InterruptedException) {
+                      // selesai
+                  }
+              }
+
+              private fun runAttempt() {
+                  val target = BotState.targetMs
+                  while (BotState.armed && target - now() > 120) {
+                      Thread.sleep(minOf(200L, maxOf(1L, target - now() - 120)))
+                  }
+                  if (!BotState.armed) return
+                  BotState.log("GO! Mencari tombol...")
+                  paymentClicks = 0
+                  lastClickAt = 0L
+                  val end = now() + 60_000
+                  var done = false
+                  while (BotState.armed && !done && now() < end) {
+                      val root = rootInActiveWindow
+                      if (root != null) done = tick(root)
+                      Thread.sleep(40)
+                  }
+                  BotState.log(
+                      if (done) "Selesai. Untuk ShopeePay/SeaBank, isi PIN di layar."
+                      else "Dihentikan atau waktu habis."
+                  )
+                  BotState.armed = false
+              }
+
+              private fun tick(root: AccessibilityNodeInfo): Boolean {
+                  if (System.currentTimeMillis() < lastClickAt + 450) return false
+                  val payTexts = PAY_TEXTS[BotState.method] ?: return true
+                  val place = findAny(root, PLACE_TEXTS)
+
+                  if (place != null) {
+                      // Halaman checkout terbuka.
+                      if (paymentClicks == 0) {
+                          val m = findAny(root, payTexts)
+                          if (m != null) {
+                              click(m)
+                              paymentClicks++
+                              lastClickAt += 450
+                              BotState.log("Metode ${BotState.method} diklik.")
+                              return false
+                          }
+                          val s = findAny(root, SECTION_TEXTS)
+                          if (s != null) {
+                              click(s)
+                              paymentClicks++
+                              lastClickAt += 450
+                              BotState.log("Bagian metode bayar dibuka.")
+                              return false
+                          }
+                      }
+                      return if (BotState.autoOrder) {
+                          click(place)
+                          BotState.log("Buat Pesanan diklik.")
+                          true
+                      } else {
+                          BotState.log("Berhenti sebelum Buat Pesanan.")
+                          true
+                      }
+                  }
+
+                  // Daftar metode bayar terbuka (tombol pesan tersembunyi).
+                  if (paymentClicks in 1..3) {
+                      val m = findAny(root, payTexts)
+                      if (m != null) {
+                          click(m)
+                          paymentClicks++
+                          lastClickAt += 450
+                          BotState.log("Memilih ${BotState.method} dari daftar.")
+                          return false
+                      }
+                  }
+
+                  val buy = findAny(root, BUY_TEXTS)
+                  if (buy != null) {
+                      click(buy)
+                      BotState.log("Beli Sekarang diklik.")
+                  }
+                  return false
+              }
+
+              private fun findAny(root: AccessibilityNodeInfo, texts: List<String>): AccessibilityNodeInfo? {
+                  for (t in texts) {
+                      val list = root.findAccessibilityNodeInfosByText(t) ?: continue
+                      for (n in list) {
+                          if (n.isVisibleToUser && n.isEnabled) return n
+                      }
+                  }
+                  return null
+              }
+
+              private fun click(node: AccessibilityNodeInfo) {
+                  var c: AccessibilityNodeInfo? = node
+                  while (c != null && !c.isClickable) c = c.parent
+                  (c ?: node).performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                  lastClickAt = System.currentTimeMillis()
+              }
+          }
+
+          class MainActivity : Activity() {
+              private lateinit var logView: TextView
+              private val tz: TimeZone = TimeZone.getTimeZone("Asia/Jakarta")
+              private val bulan = listOf(
+                  "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+                  "Juli", "Agustus", "September", "Oktober", "November", "Desember"
+              )
+
+              private fun label(text: String, size: Float = 14f, bold: Boolean = false): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.textSize = size
+                  t.setTextColor(0xFFE2E8F0.toInt())
+                  if (bold) t.setTypeface(null, android.graphics.Typeface.BOLD)
+                  return t
+              }
+
+              private fun dropdown(items: List<String>, selected: Int): Spinner {
+                  val sp = Spinner(this)
+                  sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, items)
+                  sp.setSelection(selected)
+                  return sp
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.setPadding(pad, pad, pad, pad)
+                  col.setBackgroundColor(0xFF0F172A.toInt())
+                  fun add(v: View) = col.addView(v)
+
+                  add(label("Flash Sale Bot", 24f, true))
+                  add(label("Shopee Flash Sale Auto Order", 13f))
+
+                  // 1. Link barang
+                  add(label("\n1. Link barang Shopee", 16f, true))
+                  val linkEdit = EditText(this)
+                  linkEdit.hint = "Tempel link produk Shopee di sini..."
+                  linkEdit.setHintTextColor(0xFF64748B.toInt())
+                  linkEdit.setTextColor(0xFFFFFFFF.toInt())
+                  linkEdit.setSingleLine()
+                  add(linkEdit)
+
+                  // 2. Pembayaran
+                  add(label("\n2. Cara pembayaran", 16f, true))
+                  add(label("Alamat memakai alamat utama di akun Shopee Anda. PIN/OTP diisi sendiri di Shopee.", 12f))
+                  val rg = RadioGroup(this)
+                  val payNames = listOf("ShopeePay", "COD", "SeaBank")
+                  val radios = payNames.map { n ->
+                      val r = RadioButton(this)
+                      r.text = if (n == "COD") "COD / Bayar di Tempat" else n
+                      r.setTextColor(0xFFE2E8F0.toInt())
+                      rg.addView(r)
+                      r
+                  }
+                  radios[0].isChecked = true
+                  add(rg)
+                  val autoCb = CheckBox(this)
+                  autoCb.text = "Klik 'Buat Pesanan' otomatis"
+                  autoCb.setTextColor(0xFFE2E8F0.toInt())
+                  autoCb.isChecked = true
+                  add(autoCb)
+
+                  // 3. Jadwal
+                  add(label("\n3. Jadwal flash sale (WIB)", 16f, true))
+                  val tm = Calendar.getInstance(tz)
+                  tm.add(Calendar.DAY_OF_MONTH, 1)
+                  val thisYear = tm.get(Calendar.YEAR)
+                  val spDay = dropdown((1..31).map { it.toString() }, tm.get(Calendar.DAY_OF_MONTH) - 1)
+                  val spMonth = dropdown(bulan, tm.get(Calendar.MONTH))
+                  val spYear = dropdown(listOf(thisYear, thisYear + 1).map { it.toString() }, 0)
+                  val spHour = dropdown((0..23).map { "%02d".format(it) }, 0)
+                  val spMin = dropdown((0..59).map { "%02d".format(it) }, 0)
+                  val row1 = LinearLayout(this)
+                  row1.orientation = LinearLayout.HORIZONTAL
+                  val row2 = LinearLayout(this)
+                  row2.orientation = LinearLayout.HORIZONTAL
+                  for (sp in listOf(spDay, spMonth, spYear)) {
+                      row1.addView(sp, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  }
+                  row2.addView(label("Jam "), LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                  row2.addView(spHour, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  row2.addView(label(" Menit "), LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                  row2.addView(spMin, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  add(row1)
+                  add(row2)
+
+                  val btnAcc = Button(this)
+                  btnAcc.text = "Aktifkan layanan aksesibilitas (sekali saja)"
+                  btnAcc.setOnClickListener {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+                  add(btnAcc)
+
+                  val btnStart = Button(this)
+                  btnStart.text = "Jalankan Bot"
+                  btnStart.setOnClickListener {
+                      val link = linkEdit.text.toString().trim()
+                      val cal = Calendar.getInstance(tz)
+                      cal.isLenient = false
+                      cal.clear()
+                      cal.set(
+                          spYear.selectedItem.toString().toInt(),
+                          spMonth.selectedItemPosition,
+                          spDay.selectedItem.toString().toInt(),
+                          spHour.selectedItem.toString().toInt(),
+                          spMin.selectedItem.toString().toInt(),
+                          0
+                      )
+                      val target = try { cal.timeInMillis } catch (e: Exception) { null }
+                      val timeText = "${spDay.selectedItem} ${spMonth.selectedItem} ${spYear.selectedItem} " +
+                          "${spHour.selectedItem}:${spMin.selectedItem}:00 WIB"
+                      if (target == null) {
+                          Toast.makeText(this, "Tanggal tidak valid", Toast.LENGTH_LONG).show()
+                      } else if (!link.startsWith("http") || !(link.contains("shopee") || link.contains("shp.ee"))) {
+                          Toast.makeText(this, "Isi link produk Shopee yang benar", Toast.LENGTH_LONG).show()
+                      } else if (BotService.instance == null) {
+                          Toast.makeText(this, "Aktifkan layanan aksesibilitas dulu", Toast.LENGTH_LONG).show()
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      } else {
+                          val idx = radios.indexOfFirst { it.isChecked }.coerceAtLeast(0)
+                          BotState.armed = false
+                          BotState.method 
