@@ -302,6 +302,7 @@ jobs:
                   val buy = findAny(root, BUY_TEXTS)
                   if (buy != null) {
                       click(buy)
+                      lastClickAt += 2500
                       BotState.log("Beli Sekarang diklik.")
                   }
                   return false
