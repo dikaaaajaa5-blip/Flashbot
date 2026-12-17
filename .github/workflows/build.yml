@@ -449,4 +449,73 @@ jobs:
                       } else {
                           val idx = radios.indexOfFirst { it.isChecked }.coerceAtLeast(0)
                           BotState.armed = false
-                          BotState.method 
+                          BotState.method  = payNames[idx]
+                                                    BotState.autoOrder = autoCb.isChecked
+                          Thread {
+                              BotState.offsetMs = ntpOffset()
+                              BotState.log("Selisih jam vs NTP: ${BotState.offsetMs} ms")
+                              if (target - (System.currentTimeMillis() + BotState.offsetMs) < -5000L) {
+                                  BotState.log("Waktu sudah lewat.")
+                              } else {
+                                  BotState.targetMs = target
+                                  BotState.armed = true
+                                  BotState.log("Siaga: $timeText. Di Shopee, pilih varian lalu biarkan layar menyala.")
+                              }
+                          }.start()
+                          try {
+                              val i = Intent(Intent.ACTION_VIEW, Uri.parse(link))
+                              i.setPackage("com.shopee.id")
+                              startActivity(i)
+                          } catch (e: Exception) {
+                              val i = packageManager.getLaunchIntentForPackage("com.shopee.id")
+                              if (i != null) startActivity(i)
+                              else Toast.makeText(this, "Aplikasi Shopee tidak ditemukan", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+                  add(btnStart)
+
+                  val btnStop = Button(this)
+                  btnStop.text = "Hentikan"
+                  btnStop.setOnClickListener {
+                      BotState.armed = false
+                      BotState.log("Dihentikan pengguna.")
+                  }
+                  add(btnStop)
+
+                  logView = TextView(this)
+                  logView.textSize = 12f
+                  logView.setTextColor(0xFF94A3B8.toInt())
+                  add(logView)
+
+                  val sv = ScrollView(this)
+                  sv.setBackgroundColor(0xFF0F172A.toInt())
+                  sv.addView(col)
+                  setContentView(sv)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  synchronized(BotState.buf) { logView.text = BotState.buf.toString() }
+                  BotState.onLog = { line -> runOnUiThread { logView.append(line) } }
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  BotState.onLog = null
+              }
+          }
+          FILE_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon -Dorg.gradle.jvmargs=-Xmx2g
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlashBot-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
